@@ -17,18 +17,30 @@ You should see a version number (e.g., `1.2.28`).
 ### Check Claude Code credentials (macOS)
 
 ```bash
-security find-generic-password -s "Claude Code-credentials" -w
+security dump-keychain ~/Library/Keychains/login.keychain-db 2>/dev/null \
+  | awk -F'"' '$2 == "svce" && $4 ~ /^Claude Code-credentials/ { print $4 }' \
+  | sort -u
 ```
 
-If this returns credentials, you're authenticated. If it fails or returns nothing, try the fallback:
+If this prints one or more `Claude Code-credentials*` service names, you're authenticated. It does not print OAuth credentials. If it fails or returns nothing, try the fallback:
 
 ### Check Claude Code credentials (fallback for all platforms)
 
 ```bash
-cat ~/.claude/.credentials.json
+node -e 'const fs = require("node:fs"); const os = require("node:os"); const path = require("node:path"); const p = path.join(os.homedir(), ".claude", ".credentials.json"); JSON.parse(fs.readFileSync(p, "utf8")); console.log("Claude Code credentials file exists and contains valid JSON");'
 ```
 
-If this file exists and contains valid JSON, you're authenticated.
+If this prints the confirmation message, you're authenticated. It verifies that the file exists and parses without printing credential JSON.
+
+### Use a specific Claude Code account (macOS)
+
+If multiple Claude Code accounts are stored in Keychain, a terminal can pin one exact service name from the macOS check above:
+
+```bash
+OPENCODE_CLAUDE_AUTH_KEYCHAIN_SERVICE="Claude Code-credentials-e8dc196c" opencode
+```
+
+Use this when two OpenCode terminals need different Claude Code accounts at the same time. The variable is process-local and does not change the account selected by `opencode auth login`.
 
 ### If credentials don't exist
 

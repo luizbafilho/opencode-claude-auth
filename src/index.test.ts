@@ -30,6 +30,10 @@ type TestAuthLoader = (
   fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 }>
 
+type TestAuthMethod = {
+  authorize(inputs?: { account?: string }): Promise<unknown>
+}
+
 interface Account {
   label: string
   source: string
@@ -166,6 +170,8 @@ export function readAllClaudeAccounts() {
   return [{ label: "Account 1", source: "Claude Code-credentials", credentials }]
 }
 
+export function getConfiguredKeychainService() { return null }
+
 export function refreshAccount(source) {
   readCount += 1
   return credentials
@@ -192,6 +198,97 @@ export function __getReadCount() {
   return {
     helpersModule,
     keychainModule: keychainModule as { __getReadCount: () => number },
+  }
+}
+
+async function loadPluginWithCredentialStubs(options: {
+  accounts: Account[]
+  configuredService?: string | null
+  persistedSource?: string | null
+}): Promise<{
+  pluginModule: typeof import("./index.ts")
+  credentialsModule: {
+    __getActiveAccountSource: () => string | null
+    __getCalls: () => string[]
+    __getSavedSources: () => string[]
+  }
+}> {
+  const tempDir = await mkdtemp(join(tmpdir(), "opencode-claude-auth-plugin-"))
+
+  await copySourceFiles(tempDir)
+
+  await writeFile(
+    join(tempDir, "keychain.ts"),
+    `const accounts = ${JSON.stringify(options.accounts)}
+const configuredService = ${JSON.stringify(options.configuredService ?? null)}
+
+export function readAllClaudeAccounts() { return accounts }
+export function getConfiguredKeychainService() { return configuredService }
+export function refreshAccount(source) {
+  return accounts.find((a) => a.source === source)?.credentials ?? null
+}
+export function writeBackCredentials() { return true }
+export function buildAccountLabels(creds) {
+  return creds.map((_, i) => \`Account \${i + 1}\`)
+}
+`,
+    "utf8",
+  )
+
+  await writeFile(
+    join(tempDir, "credentials.ts"),
+    `let activeAccountSource = null
+let allAccounts = []
+const persistedSource = ${JSON.stringify(options.persistedSource ?? null)}
+const calls = []
+const savedSources = []
+
+export function initAccounts(accounts) { allAccounts = accounts }
+export function setActiveAccountSource(source) {
+  calls.push("setActiveAccountSource")
+  activeAccountSource = source
+}
+export function loadPersistedAccountSource() {
+  calls.push("loadPersistedAccountSource")
+  return persistedSource
+}
+export function saveAccountSource(source) {
+  calls.push("saveAccountSource")
+  savedSources.push(source)
+}
+export function refreshAccountsList() {
+  calls.push("refreshAccountsList")
+  return allAccounts
+}
+function getActiveAccount() {
+  if (activeAccountSource) {
+    const found = allAccounts.find((a) => a.source === activeAccountSource)
+    if (found) return found
+  }
+  return allAccounts[0] ?? null
+}
+export function getCachedCredentials() { return getActiveAccount()?.credentials ?? null }
+export function getCredentialsForSync() { return getCachedCredentials() }
+export function syncAuthJson() { calls.push("syncAuthJson") }
+export function __getActiveAccountSource() { return activeAccountSource }
+export function __getCalls() { return calls }
+export function __getSavedSources() { return savedSources }
+`,
+    "utf8",
+  )
+
+  const [pluginModule, credentialsModule] = await Promise.all([
+    import(pathToFileURL(join(tempDir, "index.ts")).href),
+    import(pathToFileURL(join(tempDir, "credentials.ts")).href),
+  ])
+
+  return {
+    pluginModule,
+    credentialsModule: credentialsModule as {
+      __getActiveAccountSource: () => string | null
+      __getCalls: () => string[]
+      __getSavedSources: () => string[]
+    },
   }
 }
 
@@ -250,6 +347,7 @@ describe("exported helpers", () => {
     await writeFile(
       tempKeychain,
       `export function readAllClaudeAccounts() { return [{ label: "Account 1", source: "Claude Code-credentials", credentials: { accessToken: "token", refreshToken: "refresh", expiresAt: 1 } }] }
+export function getConfiguredKeychainService() { return null }
 export function refreshAccount() { return null }
 export function writeBackCredentials() { return true }
 export function buildAccountLabels(creds) { return creds.map((_, i) => \`Account \${i + 1}\`) }
@@ -1114,6 +1212,141 @@ describe("startup account selection — uses persisted source", () => {
       resolveStartupAccount(accounts, "Claude Code-credentials-b28bbb7c")
         .credentials.accessToken,
       "at-2",
+    )
+  })
+})
+
+describe("plugin initialization — keychain service override", () => {
+  const workAccount: Account = {
+    label: "Claude Work",
+    source: "Claude Code-credentials-work",
+    credentials: makeCreds({ accessToken: "work-token" }),
+  }
+  const personalAccount: Account = {
+    label: "Claude Personal",
+    source: "Claude Code-credentials-personal",
+    credentials: makeCreds({ accessToken: "personal-token" }),
+  }
+
+  it("uses the env-selected account instead of loading persisted account source", async () => {
+    const { pluginModule, credentialsModule } =
+      await loadPluginWithCredentialStubs({
+        accounts: [workAccount, personalAccount],
+        configuredService: workAccount.source,
+        persistedSource: personalAccount.source,
+      })
+
+    await pluginModule.default({} as never)
+
+    assert.equal(
+      credentialsModule.__getActiveAccountSource(),
+      workAccount.source,
+    )
+    assert.deepEqual(
+      credentialsModule
+        .__getCalls()
+        .filter((call) => call === "loadPersistedAccountSource"),
+      [],
+    )
+  })
+
+  it("does not persist authorize() account selection when override is configured", async () => {
+    const { pluginModule, credentialsModule } =
+      await loadPluginWithCredentialStubs({
+        accounts: [workAccount, personalAccount],
+        configuredService: workAccount.source,
+        persistedSource: personalAccount.source,
+      })
+
+    const plugin = (await pluginModule.default({} as never)) as {
+      auth: { methods: TestAuthMethod[] }
+    }
+
+    await plugin.auth.methods[0].authorize({ account: workAccount.source })
+
+    assert.equal(
+      credentialsModule.__getActiveAccountSource(),
+      workAccount.source,
+    )
+    assert.deepEqual(credentialsModule.__getSavedSources(), [])
+    assert.deepEqual(
+      credentialsModule
+        .__getCalls()
+        .filter((call) => call === "saveAccountSource"),
+      [],
+    )
+  })
+
+  it("keeps persisted startup and authorize persistence when override is unset", async () => {
+    const { pluginModule, credentialsModule } =
+      await loadPluginWithCredentialStubs({
+        accounts: [workAccount, personalAccount],
+        configuredService: null,
+        persistedSource: personalAccount.source,
+      })
+
+    const plugin = (await pluginModule.default({} as never)) as {
+      auth: { methods: TestAuthMethod[] }
+    }
+
+    assert.equal(
+      credentialsModule.__getActiveAccountSource(),
+      personalAccount.source,
+    )
+    assert.deepEqual(
+      credentialsModule
+        .__getCalls()
+        .filter((call) => call === "loadPersistedAccountSource"),
+      ["loadPersistedAccountSource"],
+    )
+
+    await plugin.auth.methods[0].authorize({ account: workAccount.source })
+
+    assert.deepEqual(credentialsModule.__getSavedSources(), [
+      workAccount.source,
+    ])
+  })
+
+  it("warns clearly when configured Keychain service has no valid credentials", async () => {
+    const { pluginModule } = await loadPluginWithCredentialStubs({
+      accounts: [],
+      configuredService: workAccount.source,
+    })
+    const originalWarn = console.warn
+    const warnings: string[] = []
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "))
+    }
+
+    try {
+      await pluginModule.default({} as never)
+    } finally {
+      console.warn = originalWarn
+    }
+
+    const warning = warnings.join("\n")
+    assert.match(
+      warning,
+      /Keychain service "Claude Code-credentials-work" did not contain valid Claude Code OAuth credentials/,
+    )
+    assert.match(warning, /API key mode/)
+  })
+
+  it("does not register Claude OAuth auth when configured service has no valid credentials", async () => {
+    const { pluginModule } = await loadPluginWithCredentialStubs({
+      accounts: [],
+      configuredService: workAccount.source,
+    })
+
+    const plugin = (await pluginModule.default({} as never)) as {
+      auth?: unknown
+      "experimental.chat.system.transform"?: unknown
+    }
+
+    assert.equal(plugin.auth, undefined)
+    assert.equal(
+      typeof plugin["experimental.chat.system.transform"],
+      "function",
     )
   })
 })

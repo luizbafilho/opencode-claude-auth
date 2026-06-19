@@ -4,8 +4,11 @@ import { writeFileSync, mkdirSync, rmSync } from "node:fs"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
+import { pathToFileURL } from "node:url"
 import {
   buildAccountLabels,
+  getConfiguredKeychainService,
+  KEYCHAIN_SERVICE_ENV,
   updateCredentialBlob,
   writeBackCredentials,
 } from "./keychain.ts"
@@ -81,6 +84,193 @@ function extractServicesFromDump(output: string): string[] {
     if (svc !== PRIMARY) ordered.push(svc)
   }
   return ordered
+}
+
+function withKeychainServiceEnv<T>(value: string | undefined, run: () => T): T {
+  const original = process.env[KEYCHAIN_SERVICE_ENV]
+  try {
+    if (value === undefined) {
+      delete process.env[KEYCHAIN_SERVICE_ENV]
+    } else {
+      process.env[KEYCHAIN_SERVICE_ENV] = value
+    }
+    return run()
+  } finally {
+    if (original === undefined) {
+      delete process.env[KEYCHAIN_SERVICE_ENV]
+    } else {
+      process.env[KEYCHAIN_SERVICE_ENV] = original
+    }
+  }
+}
+
+async function withAsyncKeychainServiceEnv<T>(
+  value: string | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  const original = process.env[KEYCHAIN_SERVICE_ENV]
+  try {
+    if (value === undefined) {
+      delete process.env[KEYCHAIN_SERVICE_ENV]
+    } else {
+      process.env[KEYCHAIN_SERVICE_ENV] = value
+    }
+    return await run()
+  } finally {
+    if (original === undefined) {
+      delete process.env[KEYCHAIN_SERVICE_ENV]
+    } else {
+      process.env[KEYCHAIN_SERVICE_ENV] = original
+    }
+  }
+}
+
+async function withDarwinPlatform<T>(run: () => Promise<T>): Promise<T> {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")
+  Object.defineProperty(process, "platform", { value: "darwin" })
+  try {
+    return await run()
+  } finally {
+    if (descriptor) Object.defineProperty(process, "platform", descriptor)
+  }
+}
+
+async function withCredentialsFile<T>(
+  rawCredentials: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  const originalHome = process.env.HOME
+  const tempHome = await mkdtemp(join(tmpdir(), "opencode-claude-auth-home-"))
+  process.env.HOME = tempHome
+
+  try {
+    const claudeDir = join(tempHome, ".claude")
+    mkdirSync(claudeDir, { recursive: true })
+    writeFileSync(join(claudeDir, ".credentials.json"), rawCredentials)
+    return await run()
+  } finally {
+    if (typeof originalHome === "string") {
+      process.env.HOME = originalHome
+    } else {
+      delete process.env.HOME
+    }
+    rmSync(tempHome, { recursive: true, force: true })
+  }
+}
+
+type IsolatedKeychainModule = Pick<
+  typeof import("./keychain.ts"),
+  "readAllClaudeAccounts"
+>
+
+interface FakeChildProcessCalls {
+  execFileSync: Array<{ file: string; args: string[] }>
+  execSync: string[]
+}
+
+async function loadKeychainWithFakeSecurity(input: {
+  dump: string
+  keychainEntries: Record<string, string>
+}): Promise<{
+  keychain: IsolatedKeychainModule
+  calls: FakeChildProcessCalls
+  cleanup: () => void
+}> {
+  const tempDir = await mkdtemp(join(tmpdir(), "opencode-claude-auth-kc-"))
+  const tempKeychain = join(tempDir, "keychain.ts")
+  const tempChildProcess = join(tempDir, "fake-child-process.ts")
+
+  const source = readFileSync(
+    new URL("./keychain.ts", import.meta.url),
+    "utf8",
+  ).replace('from "node:child_process"', 'from "./fake-child-process.ts"')
+
+  writeFileSync(tempKeychain, source, "utf8")
+  writeFileSync(
+    join(tempDir, "logger.ts"),
+    "export function log() {}\n",
+    "utf8",
+  )
+  writeFileSync(
+    tempChildProcess,
+    `const keychainEntries = ${JSON.stringify(input.keychainEntries)}
+export const calls = { execFileSync: [], execSync: [] }
+
+export function execFileSync(file, args) {
+  calls.execFileSync.push({ file, args })
+  const serviceName = args[2]
+  if (Object.prototype.hasOwnProperty.call(keychainEntries, serviceName)) {
+    return keychainEntries[serviceName]
+  }
+
+  const error = new Error("Keychain item not found")
+  error.status = 44
+  throw error
+}
+
+export function execSync(command) {
+  calls.execSync.push(command)
+  return ${JSON.stringify(input.dump)}
+}
+`,
+    "utf8",
+  )
+
+  const keychain = (await import(
+    pathToFileURL(tempKeychain).href
+  )) as IsolatedKeychainModule
+  const childProcess = (await import(pathToFileURL(tempChildProcess).href)) as {
+    calls: FakeChildProcessCalls
+  }
+
+  return {
+    keychain,
+    calls: childProcess.calls,
+    cleanup: () => rmSync(tempDir, { recursive: true, force: true }),
+  }
+}
+
+function makeCredentialsRaw(accessToken: string): string {
+  return JSON.stringify({
+    claudeAiOauth: {
+      accessToken,
+      refreshToken: `${accessToken}-refresh`,
+      expiresAt: 1700000000000,
+    },
+  })
+}
+
+async function assertConfiguredServiceDoesNotFallBack(
+  keychainEntries: Record<string, string>,
+): Promise<void> {
+  const configuredService = "Claude Code-credentials-e8dc196c"
+  const fallbackService = "Claude Code-credentials"
+  const isolated = await loadKeychainWithFakeSecurity({
+    dump: `"svce"<blob>="${fallbackService}"`,
+    keychainEntries: {
+      [fallbackService]: makeCredentialsRaw("discovered-at"),
+      ...keychainEntries,
+    },
+  })
+
+  try {
+    await withCredentialsFile(makeCredentialsRaw("file-at"), async () => {
+      await withDarwinPlatform(async () => {
+        await withAsyncKeychainServiceEnv(configuredService, async () => {
+          const accounts = isolated.keychain.readAllClaudeAccounts()
+
+          assert.deepEqual(accounts, [])
+          assert.deepEqual(isolated.calls.execSync, [])
+          assert.deepEqual(
+            isolated.calls.execFileSync.map((call) => call.args[2]),
+            [configuredService],
+          )
+        })
+      })
+    })
+  } finally {
+    isolated.cleanup()
+  }
 }
 
 function readCredentialsFile(credPath: string): {
@@ -299,6 +489,81 @@ attributes:
     const services = extractServicesFromDump(dump)
     assert.equal(services.length, 5)
     assert.equal(services[0], "Claude Code-credentials")
+  })
+})
+
+describe("keychain service env override", () => {
+  it("documents the supported override variable name", () => {
+    assert.equal(KEYCHAIN_SERVICE_ENV, "OPENCODE_CLAUDE_AUTH_KEYCHAIN_SERVICE")
+  })
+
+  it("returns the exact configured service string", () => {
+    withKeychainServiceEnv("Claude Code-credentials-e8dc196c", () => {
+      assert.equal(
+        getConfiguredKeychainService(),
+        "Claude Code-credentials-e8dc196c",
+      )
+    })
+  })
+
+  it("trims surrounding whitespace from the configured service", () => {
+    withKeychainServiceEnv("  Claude Code-credentials-b28bbb7c  ", () => {
+      assert.equal(
+        getConfiguredKeychainService(),
+        "Claude Code-credentials-b28bbb7c",
+      )
+    })
+  })
+
+  it("returns null when the configured service is unset or blank", () => {
+    for (const value of [undefined, "", "  \t\n  "]) {
+      withKeychainServiceEnv(value, () => {
+        assert.equal(getConfiguredKeychainService(), null)
+      })
+    }
+  })
+
+  it("readAllClaudeAccounts reads only the configured service", async () => {
+    const configuredService = "Claude Code-credentials-e8dc196c"
+    const fallbackService = "Claude Code-credentials"
+    const isolated = await loadKeychainWithFakeSecurity({
+      dump: `"svce"<blob>="${fallbackService}"`,
+      keychainEntries: {
+        [configuredService]: makeCredentialsRaw("configured-at"),
+        [fallbackService]: makeCredentialsRaw("discovered-at"),
+      },
+    })
+
+    try {
+      await withDarwinPlatform(async () => {
+        await withAsyncKeychainServiceEnv(configuredService, async () => {
+          const accounts = isolated.keychain.readAllClaudeAccounts()
+
+          assert.deepEqual(isolated.calls.execSync, [])
+          assert.deepEqual(
+            isolated.calls.execFileSync.map((call) => call.args[2]),
+            [configuredService],
+          )
+          assert.equal(accounts.length, 1)
+          assert.equal(accounts[0].source, configuredService)
+          assert.equal(accounts[0].credentials.accessToken, "configured-at")
+        })
+      })
+    } finally {
+      isolated.cleanup()
+    }
+  })
+
+  it("readAllClaudeAccounts returns no accounts when the configured service is missing", async () => {
+    await assertConfiguredServiceDoesNotFallBack({})
+  })
+
+  it("readAllClaudeAccounts returns no accounts when the configured service is invalid", async () => {
+    await assertConfiguredServiceDoesNotFallBack({
+      "Claude Code-credentials-e8dc196c": JSON.stringify({
+        claudeAiOauth: { accessToken: "configured-at" },
+      }),
+    })
   })
 })
 

@@ -19,6 +19,13 @@ export interface ClaudeAccount {
 
 const PRIMARY_SERVICE = "Claude Code-credentials"
 
+export const KEYCHAIN_SERVICE_ENV = "OPENCODE_CLAUDE_AUTH_KEYCHAIN_SERVICE"
+
+export function getConfiguredKeychainService(): string | null {
+  const service = process.env[KEYCHAIN_SERVICE_ENV]?.trim()
+  return service || null
+}
+
 function parseCredentials(raw: string): ClaudeCredentials | null {
   let parsed: unknown
   try {
@@ -75,8 +82,9 @@ function parseCredentials(raw: string): ClaudeCredentials | null {
 
 function readKeychainService(serviceName: string): string | null {
   try {
-    const result = execSync(
-      `security find-generic-password -s "${serviceName}" -w`,
+    const result = execFileSync(
+      "/usr/bin/security",
+      ["find-generic-password", "-s", serviceName, "-w"],
       {
         timeout: 2000,
         encoding: "utf-8",
@@ -216,7 +224,10 @@ export function readAllClaudeAccounts(): ClaudeAccount[] {
     return [{ label, source: "file", credentials: creds }]
   }
 
-  const services = listClaudeKeychainServices()
+  const configuredService = getConfiguredKeychainService()
+  const services = configuredService
+    ? [configuredService]
+    : listClaudeKeychainServices()
   const rawAccounts: Array<{ source: string; credentials: ClaudeCredentials }> =
     []
 
@@ -228,7 +239,7 @@ export function readAllClaudeAccounts(): ClaudeAccount[] {
     rawAccounts.push({ source: svc, credentials: creds })
   }
 
-  if (rawAccounts.length === 0) {
+  if (!configuredService && rawAccounts.length === 0) {
     const creds = readCredentialsFile()
     if (creds) rawAccounts.push({ source: "file", credentials: creds })
   }

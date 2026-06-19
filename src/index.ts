@@ -1,7 +1,11 @@
 import type { Plugin } from "@opencode-ai/plugin"
 import crypto from "node:crypto"
 import { config } from "./model-config.ts"
-import { readAllClaudeAccounts, type ClaudeAccount } from "./keychain.ts"
+import {
+  getConfiguredKeychainService,
+  readAllClaudeAccounts,
+  type ClaudeAccount,
+} from "./keychain.ts"
 import { initLogger, log } from "./logger.ts"
 import {
   addExcludedBeta,
@@ -217,6 +221,15 @@ export function buildRequestHeaders(
 
 const SYNC_INTERVAL = 5 * 60 * 1000 // 5 minutes
 
+function ensureClaudeCodeIdentity(output: { system: string[] }): void {
+  const hasIdentityPrefix = output.system.some((entry) =>
+    entry.includes(SYSTEM_IDENTITY_PREFIX),
+  )
+  if (!hasIdentityPrefix) {
+    output.system.unshift(SYSTEM_IDENTITY_PREFIX)
+  }
+}
+
 const plugin: Plugin = async () => {
   initLogger()
 
@@ -235,10 +248,13 @@ const plugin: Plugin = async () => {
 
   initAccounts(accounts)
 
+  const configuredService = getConfiguredKeychainService()
   const defaultAccountSource = accounts[0]?.source ?? null
 
   if (accounts.length > 0) {
-    const persistedSource = loadPersistedAccountSource()
+    const persistedSource = configuredService
+      ? null
+      : loadPersistedAccountSource()
     const defaultAccount =
       (persistedSource && accounts.find((a) => a.source === persistedSource)) ||
       accounts[0]
@@ -271,10 +287,33 @@ const plugin: Plugin = async () => {
     }, SYNC_INTERVAL)
     syncTimer.unref()
   } else {
-    log("plugin_init_no_accounts", { reason: "no credentials found" })
+    const reason = configuredService
+      ? `Keychain service "${configuredService}" did not contain valid Claude Code OAuth credentials.`
+      : "No Claude Code credentials found."
+    log("plugin_init_no_accounts", {
+      reason: configuredService
+        ? "configured keychain service unavailable"
+        : "no credentials found",
+      configuredService: configuredService ?? undefined,
+    })
     console.warn(
-      "opencode-claude-auth: No Claude Code credentials found. Running in API key mode with transform hook enabled.",
+      `opencode-claude-auth: ${reason} Running in API key mode with transform hook enabled.`,
     )
+  }
+
+  if (accounts.length === 0) {
+    return {
+      config: async (opencodeConfig) => {
+        applyOpencodeConfig(opencodeConfig)
+      },
+      "experimental.chat.system.transform": async (input, output) => {
+        if (input.model?.providerID !== "anthropic") {
+          return
+        }
+
+        ensureClaudeCodeIdentity(output)
+      },
+    }
   }
 
   return {
@@ -286,12 +325,7 @@ const plugin: Plugin = async () => {
         return
       }
 
-      const hasIdentityPrefix = output.system.some((entry) =>
-        entry.includes(SYSTEM_IDENTITY_PREFIX),
-      )
-      if (!hasIdentityPrefix) {
-        output.system.unshift(SYSTEM_IDENTITY_PREFIX)
-      }
+      ensureClaudeCodeIdentity(output)
     },
     auth: {
       provider: "anthropic",
@@ -488,7 +522,8 @@ const plugin: Plugin = async () => {
           get prompts() {
             const currentAccounts = refreshAccountsList()
             const currentSource =
-              loadPersistedAccountSource() ?? defaultAccountSource
+              (configuredService ? null : loadPersistedAccountSource()) ??
+              defaultAccountSource
             if (currentAccounts.length <= 1) return []
             return [
               {
@@ -522,7 +557,9 @@ const plugin: Plugin = async () => {
             const creds = getCachedCredentials() ?? chosen.credentials
 
             syncAuthJson(creds)
-            saveAccountSource(chosen.source)
+            if (!configuredService) {
+              saveAccountSource(chosen.source)
+            }
 
             const sourceDescription =
               chosen.source === "file"

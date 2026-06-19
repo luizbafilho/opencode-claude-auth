@@ -96,6 +96,32 @@ Select "Switch Claude Code account" and pick the account you want to use. Your s
 
 If only one account is found, the switcher is hidden and the plugin uses it directly.
 
+### Use different accounts in different terminals
+
+The account switcher stores one global selection. To run two OpenCode terminals with different Claude Code accounts at the same time, set the process-local `OPENCODE_CLAUDE_AUTH_KEYCHAIN_SERVICE` variable in each terminal:
+
+First list the available service names. This command prints only matching Keychain service names, not OAuth credentials:
+
+```bash
+security dump-keychain ~/Library/Keychains/login.keychain-db 2>/dev/null \
+  | awk -F'"' '$2 == "svce" && $4 ~ /^Claude Code-credentials/ { print $4 }' \
+  | sort -u
+```
+
+Terminal 1:
+
+```bash
+OPENCODE_CLAUDE_AUTH_KEYCHAIN_SERVICE="Claude Code-credentials" opencode
+```
+
+Terminal 2:
+
+```bash
+OPENCODE_CLAUDE_AUTH_KEYCHAIN_SERVICE="Claude Code-credentials-e8dc196c" opencode
+```
+
+The value must match the exact macOS Keychain service name. When this variable is set, the plugin reads only that Keychain item and does not update the shared account selection used by `opencode auth login`.
+
 ## Troubleshooting
 
 | Problem                                             | Solution                                                                                                           |
@@ -180,14 +206,15 @@ This reads your stored credentials, calls Anthropic's OAuth token endpoint, and 
 
 All configurable parameters can be overridden via environment variables. If Anthropic changes something before we publish an update, set an env var and keep working:
 
-| Variable                            | Description                                                                                                                                                                            | Default                                                                                                 |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `ANTHROPIC_CLI_VERSION`             | Claude CLI version for user-agent and billing headers                                                                                                                                  | `2.1.80`                                                                                                |
-| `ANTHROPIC_USER_AGENT`              | Full User-Agent string (overrides CLI version)                                                                                                                                         | `claude-cli/{version} (external, cli)`                                                                  |
-| `ANTHROPIC_BETA_FLAGS`              | Comma-separated beta feature flags                                                                                                                                                     | `claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,prompt-caching-scope-2026-01-05` |
-| `ANTHROPIC_ENABLE_1M_CONTEXT`       | Enable 1M token context window for 4.6+ models (requires Max subscription)                                                                                                             | `false`                                                                                                 |
-| `CLAUDE_AUTH_DEBUG`                 | Enable diagnostic logging (`1` for default path, or a custom file path)                                                                                                                | disabled                                                                                                |
-| `OPENCODE_CLAUDE_AUTH_MAX_RETRY_MS` | Max ms the plugin waits when honouring a 429/529 `retry-after` header. Beyond this cap the response surfaces immediately so OpenCode doesn't appear to hang on hour-long quota resets. | `30000`                                                                                                 |
+| Variable                                | Description                                                                                                                                                                            | Default                                                                                                 |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `ANTHROPIC_CLI_VERSION`                 | Claude CLI version for user-agent and billing headers                                                                                                                                  | `2.1.80`                                                                                                |
+| `ANTHROPIC_USER_AGENT`                  | Full User-Agent string (overrides CLI version)                                                                                                                                         | `claude-cli/{version} (external, cli)`                                                                  |
+| `ANTHROPIC_BETA_FLAGS`                  | Comma-separated beta feature flags                                                                                                                                                     | `claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,prompt-caching-scope-2026-01-05` |
+| `ANTHROPIC_ENABLE_1M_CONTEXT`           | Enable 1M token context window for 4.6+ models (requires Max subscription)                                                                                                             | `false`                                                                                                 |
+| `CLAUDE_AUTH_DEBUG`                     | Enable diagnostic logging (`1` for default path, or a custom file path)                                                                                                                | disabled                                                                                                |
+| `OPENCODE_CLAUDE_AUTH_KEYCHAIN_SERVICE` | macOS only: exact Keychain service name to read for Claude Code credentials; process-local and useful when different terminals need different accounts                                 | unset                                                                                                   |
+| `OPENCODE_CLAUDE_AUTH_MAX_RETRY_MS`     | Max ms the plugin waits when honouring a 429/529 `retry-after` header. Beyond this cap the response surfaces immediately so OpenCode doesn't appear to hang on hour-long quota resets. | `30000`                                                                                                 |
 
 Example:
 
